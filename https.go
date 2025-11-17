@@ -310,6 +310,13 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 				// original connecting IP as well
 				req.RemoteAddr = r.RemoteAddr
 				ctx.Logf("req %v", r.Host)
+				
+				// Handle Expect: 100-continue properly by forwarding to server first
+				if req.Header.Get("Expect") == "100-continue" {
+					if !proxy.handleExpectContinue(req, rawClientTls, r.Host, ctx) {
+						return
+					}
+				}
 
 				if !strings.HasPrefix(req.URL.String(), "https://") {
 					req.URL, err = url.Parse("https://" + r.Host + req.URL.String())
@@ -694,4 +701,166 @@ func (proxy *ProxyHttpServer) initializeTLSconnection(
 		return nil, err
 	}
 	return tlsConn, nil
+}
+
+// handleExpectContinue implements RFC 7231 compliant handling of Expect: 100-continue
+// Returns true if processing should continue, false if connection should be closed
+func (proxy *ProxyHttpServer) handleExpectContinue(
+	req *http.Request,
+	clientConn io.ReadWriter,
+	host string,
+	ctx *ProxyCtx,
+) bool {
+	ctx.Logf("Handling Expect: 100-continue for %s", req.URL)
+
+	// Establish connection to upstream server
+	if !hasPort.MatchString(host) {
+		host += ":443"
+	}
+	
+	targetConn, err := proxy.connectDial(ctx, "tcp", host)
+	if err != nil {
+		ctx.Warnf("Cannot dial upstream for 100-continue: %v", err)
+		sendErrorResponse(clientConn, ctx, 502, "Bad Gateway")
+		return false
+	}
+	defer targetConn.Close()
+
+	// Wrap in TLS
+	tlsConn := tls.Client(targetConn, proxy.Tr.TLSClientConfig)
+	if err := tlsConn.HandshakeContext(req.Context()); err != nil {
+		ctx.Warnf("TLS handshake failed with upstream for 100-continue: %v", err)
+		sendErrorResponse(clientConn, ctx, 502, "Bad Gateway")
+		return false
+	}
+
+	// Write request headers (but not body) to upstream
+	if err := writeRequestHeadersOnly(req, tlsConn); err != nil {
+		ctx.Warnf("Failed to write headers to upstream: %v", err)
+		sendErrorResponse(clientConn, ctx, 502, "Bad Gateway")
+		return false
+	}
+
+	// Read server's response (100-continue, 417, or final status)
+	serverReader := bufio.NewReader(tlsConn)
+	interimResp, err := http.ReadResponse(serverReader, req)
+	if err != nil {
+		ctx.Warnf("Failed to read interim response from upstream: %v", err)
+		sendErrorResponse(clientConn, ctx, 502, "Bad Gateway")
+		return false
+	}
+
+	if interimResp.StatusCode == 100 {
+		// Server approved - send 100 Continue to client
+		ctx.Logf("Server sent 100 Continue, forwarding to client")
+		if _, err := io.WriteString(clientConn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			ctx.Warnf("Failed to send 100 Continue to client: %v", err)
+			return false
+		}
+
+		// Now forward the request body to server
+		if _, err := io.Copy(tlsConn, req.Body); err != nil {
+			ctx.Warnf("Failed to forward body to upstream: %v", err)
+			return false
+		}
+		req.Body.Close()
+
+		// Read final response from server
+		finalResp, err := http.ReadResponse(serverReader, req)
+		if err != nil {
+			ctx.Warnf("Failed to read final response from upstream: %v", err)
+			sendErrorResponse(clientConn, ctx, 502, "Bad Gateway")
+			return false
+		}
+
+		// Forward final response to client
+		return proxy.forwardResponseToClient(finalResp, clientConn, ctx)
+
+	} else {
+		// Server sent 417 or final error response - forward to client without body
+		ctx.Logf("Server sent %d instead of 100 Continue, forwarding to client", interimResp.StatusCode)
+		req.Body.Close() // Don't send body if server rejected
+		return proxy.forwardResponseToClient(interimResp, clientConn, ctx)
+	}
+}
+
+// writeRequestHeadersOnly writes the request line and headers without the body
+func writeRequestHeadersOnly(req *http.Request, w io.Writer) error {
+	// Build request URI
+	requestURI := req.URL.RequestURI()
+	if requestURI == "" {
+		requestURI = "/"
+	}
+
+	// Write request line
+	if _, err := fmt.Fprintf(w, "%s %s HTTP/1.1\r\n", req.Method, requestURI); err != nil {
+		return err
+	}
+
+	// Write Host header
+	host := req.Host
+	if host == "" && req.URL != nil {
+		host = req.URL.Host
+	}
+	if host != "" {
+		if _, err := fmt.Fprintf(w, "Host: %s\r\n", host); err != nil {
+			return err
+		}
+	}
+
+	// Write other headers
+	if err := req.Header.Write(w); err != nil {
+		return err
+	}
+
+	// End of headers
+	_, err := io.WriteString(w, "\r\n")
+	return err
+}
+
+// forwardResponseToClient forwards an HTTP response to the client
+func (proxy *ProxyHttpServer) forwardResponseToClient(
+	resp *http.Response,
+	clientConn io.Writer,
+	ctx *ProxyCtx,
+) bool {
+	// Apply response filters
+	resp = proxy.filterResponse(resp, ctx)
+	defer resp.Body.Close()
+
+	// Write status line
+	statusLine := fmt.Sprintf("HTTP/1.1 %d %s\r\n", resp.StatusCode, resp.Status[4:])
+	if _, err := io.WriteString(clientConn, statusLine); err != nil {
+		ctx.Warnf("Failed to write status line to client: %v", err)
+		return false
+	}
+
+	// Write headers
+	if err := resp.Header.Write(clientConn); err != nil {
+		ctx.Warnf("Failed to write headers to client: %v", err)
+		return false
+	}
+	if _, err := io.WriteString(clientConn, "\r\n"); err != nil {
+		ctx.Warnf("Failed to write header terminator to client: %v", err)
+		return false
+	}
+
+	// Write body
+	if _, err := io.Copy(clientConn, resp.Body); err != nil {
+		ctx.Warnf("Failed to write body to client: %v", err)
+		return false
+	}
+
+	return false // Connection should close after this response
+}
+
+// sendErrorResponse sends a simple error response to the client
+func sendErrorResponse(w io.Writer, ctx *ProxyCtx, statusCode int, message string) {
+	statusText := http.StatusText(statusCode)
+	if statusText == "" {
+		statusText = message
+	}
+	response := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Length: %d\r\n\r\n%s",
+		statusCode, statusText, len(message), message)
+	io.WriteString(w, response)
 }
