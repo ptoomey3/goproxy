@@ -306,6 +306,18 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 					return
 				}
 
+				// Handle Expect: 100-continue header
+				// Send 100 Continue to client immediately to unblock body transmission.
+				// We keep the Expect header in the request so the upstream server also
+				// validates it. If the server would reject, we'll get that error during
+				// RoundTrip, though the client will have already sent the body.
+				if req.Header.Get("Expect") == "100-continue" {
+					if _, err := io.WriteString(rawClientTls, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+						ctx.Warnf("Cannot write 100 Continue response to client: %v", err)
+						return
+					}
+				}
+
 				// since we're converting the request, need to carry over the
 				// original connecting IP as well
 				req.RemoteAddr = r.RemoteAddr
